@@ -17,6 +17,7 @@ use warpui::{App, ModelHandle, SingletonEntity};
 use super::FileTreeView;
 use crate::server::server_api::team::MockTeamClient;
 use crate::server::server_api::workspace::MockWorkspaceClient;
+use crate::server::telemetry::context_provider::AppTelemetryContextProvider;
 use crate::settings::CodeSettings;
 use crate::settings_view::keybindings::KeybindingChangedNotifier;
 use crate::test_util::settings::initialize_settings_for_tests;
@@ -43,6 +44,7 @@ fn initialize_app(
     app.add_singleton_model(|_| VimRegisters::new());
     app.add_singleton_model(|_| KeybindingChangedNotifier::mock());
     app.add_singleton_model(|_| AuthStateProvider::new_for_test());
+    app.add_singleton_model(AppTelemetryContextProvider::new_context_provider);
 
     let team_client = Arc::new(MockTeamClient::new());
     let workspace_client = Arc::new(MockWorkspaceClient::new());
@@ -1216,6 +1218,374 @@ fn absorbed_descendant_is_unregistered_from_lazy_loaded_paths() {
             repository_metadata_model.read(&app, |model, ctx| {
                 assert!(!model.is_lazy_loaded_path(&std_path(&a), ctx));
             });
+        });
+    });
+}
+
+fn send_stale_snapshot(
+    view: &mut FileTreeView,
+    tree: &std::path::Path,
+    ctx: &mut warpui::ViewContext<FileTreeView>,
+) {
+    view.handle_repository_metadata_event(
+        &repo_metadata::RepoMetadataEvent::FileTreeEntryUpdated {
+            id: RepositoryIdentifier::local(std_path(tree)),
+            update_type: repo_metadata::MetadataUpdateType::FullReplace,
+        },
+        ctx,
+    );
+}
+
+#[test]
+fn directory_context_menu_includes_new_directory_below_new_file() {
+    VirtualFS::test("file_tree_new_directory_menu_item", |dirs, mut vfs| {
+        vfs.mkdir("tree")
+            .with_files(vec![Stub::FileWithContent("tree/file1.txt", "hello")]);
+        let tree = dirs.tests().join("tree");
+
+        App::test((), |mut app| async move {
+            let (_, repository_metadata_model) = initialize_app(&mut app);
+            let (_, file_tree_view) = app.add_window(WindowStyle::NotStealFocus, FileTreeView::new);
+
+            file_tree_view.update(&mut app, |view, ctx| {
+                view.set_is_active(true, ctx);
+                view.set_root_directories(vec![tree.clone()], ctx);
+            });
+            await_repository_indexed(&mut app, &repository_metadata_model, &tree).await;
+
+            file_tree_view.read(&app, |view, _ctx| {
+                let root_dir = view
+                    .root_directories
+                    .get(&std_path(&tree))
+                    .expect("root directory is tracked");
+                let root_item = root_dir.items.first().expect("root header exists");
+                let id = super::FileTreeIdentifier {
+                    root: std_path(&tree),
+                    index: 0,
+                };
+                let labels: Vec<String> = view
+                    .context_menu_items(root_item, &id)
+                    .into_iter()
+                    .filter_map(|item| match item {
+                        crate::menu::MenuItem::Item(fields) => Some(fields.label().to_owned()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(labels.first().map(String::as_str), Some("New file"));
+                assert_eq!(labels.get(1).map(String::as_str), Some("New directory"));
+            });
+        });
+    });
+}
+
+#[test]
+fn cancel_create_new_directory_removes_placeholder_without_creating_dir() {
+    VirtualFS::test("file_tree_cancel_new_directory", |dirs, mut vfs| {
+        vfs.mkdir("tree")
+            .with_files(vec![Stub::FileWithContent("tree/file1.txt", "hello")]);
+        let tree = dirs.tests().join("tree");
+
+        App::test((), |mut app| async move {
+            let (_, repository_metadata_model) = initialize_app(&mut app);
+            let (_, file_tree_view) = app.add_window(WindowStyle::NotStealFocus, FileTreeView::new);
+
+            file_tree_view.update(&mut app, |view, ctx| {
+                view.set_is_active(true, ctx);
+                view.set_root_directories(vec![tree.clone()], ctx);
+            });
+            await_repository_indexed(&mut app, &repository_metadata_model, &tree).await;
+
+            let initial_paths =
+                file_tree_view.read(&app, |view, _ctx| flattened_paths(view, &tree));
+
+            file_tree_view.update(&mut app, |view, ctx| {
+                let root_id = super::FileTreeIdentifier {
+                    root: std_path(&tree),
+                    index: 0,
+                };
+                view.create_new_directory(&root_id, ctx);
+                view.cancel_pending_edit(ctx);
+            });
+
+            assert!(!tree.join("new_directory").exists());
+            file_tree_view.read(&app, |view, _ctx| {
+                assert_eq!(flattened_paths(view, &tree), initial_paths);
+                assert!(view.pending_edit.is_none());
+            });
+        });
+    });
+}
+
+#[test]
+fn create_new_directory_removes_placeholder_when_dir_already_exists() {
+    VirtualFS::test("file_tree_create_existing_directory", |dirs, mut vfs| {
+        vfs.mkdir("tree/dir1")
+            .with_files(vec![Stub::FileWithContent("tree/file1.txt", "hello")]);
+        let tree = dirs.tests().join("tree");
+
+        App::test((), |mut app| async move {
+            let (_, repository_metadata_model) = initialize_app(&mut app);
+            let (_, file_tree_view) = app.add_window(WindowStyle::NotStealFocus, FileTreeView::new);
+
+            file_tree_view.update(&mut app, |view, ctx| {
+                view.set_is_active(true, ctx);
+                view.set_root_directories(vec![tree.clone()], ctx);
+            });
+            await_repository_indexed(&mut app, &repository_metadata_model, &tree).await;
+
+            let initial_paths =
+                file_tree_view.read(&app, |view, _ctx| flattened_paths(view, &tree));
+
+            file_tree_view.update(&mut app, |view, ctx| {
+                let root_id = super::FileTreeIdentifier {
+                    root: std_path(&tree),
+                    index: 0,
+                };
+                view.create_new_directory(&root_id, ctx);
+                view.editor_view.update(ctx, |editor, ctx| {
+                    editor.set_buffer_text("dir1", ctx);
+                });
+                view.commit_pending_edit(ctx);
+            });
+
+            file_tree_view.read(&app, |view, _ctx| {
+                assert_eq!(flattened_paths(view, &tree), initial_paths);
+                assert!(view.pending_edit.is_none());
+                assert!(view.selected_item.is_none());
+            });
+        });
+    });
+}
+
+#[test]
+fn create_new_directory_survives_stale_model_snapshot() {
+    VirtualFS::test("file_tree_new_directory_stale_snapshot", |dirs, mut vfs| {
+        vfs.mkdir("tree/dir1");
+        vfs.mkdir("tree/dir2");
+        vfs.mkdir("tree/dir3");
+        let tree = dirs.tests().join("tree");
+        let created_dir = tree.join("dir4");
+
+        App::test((), |mut app| async move {
+            let (_, repository_metadata_model) = initialize_app(&mut app);
+            let (_, file_tree_view) = app.add_window(WindowStyle::NotStealFocus, FileTreeView::new);
+
+            file_tree_view.update(&mut app, |view, ctx| {
+                view.set_is_active(true, ctx);
+                view.set_root_directories(vec![tree.clone()], ctx);
+            });
+            await_repository_indexed(&mut app, &repository_metadata_model, &tree).await;
+
+            file_tree_view.update(&mut app, |view, ctx| {
+                let root_id = super::FileTreeIdentifier {
+                    root: std_path(&tree),
+                    index: 0,
+                };
+                view.create_new_directory(&root_id, ctx);
+                view.editor_view.update(ctx, |editor, ctx| {
+                    editor.set_buffer_text("dir4", ctx);
+                });
+                view.commit_pending_edit(ctx);
+
+                send_stale_snapshot(view, &tree, ctx);
+            });
+
+            assert!(created_dir.is_dir());
+            file_tree_view.read(&app, |view, _ctx| {
+                let root_dir = view
+                    .root_directories
+                    .get(&std_path(&tree))
+                    .expect("root directory is tracked");
+                let paths = flattened_paths(view, &tree);
+                let expected_index = paths
+                    .iter()
+                    .position(|path| path == &std_path(&created_dir))
+                    .expect("new directory is present after sort");
+                assert_eq!(expected_index, 4);
+
+                let selected = view
+                    .selected_item
+                    .as_ref()
+                    .expect("new directory is selected");
+                assert!(view.pending_edit.is_none());
+                assert_eq!(selected.root, std_path(&tree));
+                assert_eq!(selected.index, expected_index);
+                assert_eq!(
+                    root_dir.items[selected.index].path(),
+                    &std_path(&created_dir)
+                );
+            });
+        });
+    });
+}
+
+#[test]
+fn pending_create_placeholder_survives_rebuild_without_replacing_dot_entry() {
+    VirtualFS::test(
+        "file_tree_pending_create_survives_rebuild",
+        |dirs, mut vfs| {
+            vfs.mkdir("tree/.dir1");
+            vfs.mkdir("tree/dir2");
+            let tree = dirs.tests().join("tree");
+
+            App::test((), |mut app| async move {
+                let (_, repository_metadata_model) = initialize_app(&mut app);
+                set_show_hidden_files(&mut app, true);
+                let (_, file_tree_view) =
+                    app.add_window(WindowStyle::NotStealFocus, FileTreeView::new);
+
+                file_tree_view.update(&mut app, |view, ctx| {
+                    view.set_is_active(true, ctx);
+                    view.set_root_directories(vec![tree.clone()], ctx);
+                });
+                await_repository_indexed(&mut app, &repository_metadata_model, &tree).await;
+
+                file_tree_view.update(&mut app, |view, ctx| {
+                    let root_id = super::FileTreeIdentifier {
+                        root: std_path(&tree),
+                        index: 0,
+                    };
+                    view.create_new_file(&root_id, ctx);
+                    // Simulate a watcher/refresh rebuild while the inline editor is still open.
+                    view.rebuild_flattened_items();
+                });
+
+                file_tree_view.read(&app, |view, _ctx| {
+                    let pending = view
+                        .pending_edit
+                        .as_ref()
+                        .expect("pending edit remains active");
+                    let root_dir = view
+                        .root_directories
+                        .get(&std_path(&tree))
+                        .expect("root directory is tracked");
+                    let edited_item = root_dir
+                        .items
+                        .get(pending.id.index)
+                        .expect("pending edit item exists");
+
+                    assert_eq!(edited_item.path(), &std_path(&tree.join("new_file")));
+                });
+            });
+        },
+    );
+}
+
+#[test]
+fn create_new_file_survives_stale_model_snapshot() {
+    VirtualFS::test("file_tree_new_file_stale_snapshot", |dirs, mut vfs| {
+        vfs.mkdir("tree")
+            .with_files(vec![Stub::FileWithContent("tree/file1.txt", "hello")]);
+        let tree = dirs.tests().join("tree");
+        let created = tree.join("file2.txt");
+
+        App::test((), |mut app| async move {
+            let (_, repository_metadata_model) = initialize_app(&mut app);
+            let (_, file_tree_view) = app.add_window(WindowStyle::NotStealFocus, FileTreeView::new);
+
+            file_tree_view.update(&mut app, |view, ctx| {
+                view.set_is_active(true, ctx);
+                view.set_root_directories(vec![tree.clone()], ctx);
+            });
+            await_repository_indexed(&mut app, &repository_metadata_model, &tree).await;
+
+            file_tree_view.update(&mut app, |view, ctx| {
+                let root_id = super::FileTreeIdentifier {
+                    root: std_path(&tree),
+                    index: 0,
+                };
+                view.create_new_file(&root_id, ctx);
+                view.editor_view.update(ctx, |editor, ctx| {
+                    editor.set_buffer_text("file2.txt", ctx);
+                });
+                view.commit_pending_edit(ctx);
+                send_stale_snapshot(view, &tree, ctx);
+            });
+
+            file_tree_view.read(&app, |view, _ctx| {
+                assert!(flattened_paths(view, &tree).contains(&std_path(&created)));
+            });
+        });
+    });
+}
+
+#[test]
+fn stale_model_snapshot_drops_created_entry_removed_from_disk() {
+    VirtualFS::test("file_tree_removed_before_indexed", |dirs, mut vfs| {
+        vfs.mkdir("tree")
+            .with_files(vec![Stub::FileWithContent("tree/file1.txt", "hello")]);
+        let tree = dirs.tests().join("tree");
+        let created = tree.join("dir1");
+
+        App::test((), |mut app| async move {
+            let (_, repository_metadata_model) = initialize_app(&mut app);
+            let (_, file_tree_view) = app.add_window(WindowStyle::NotStealFocus, FileTreeView::new);
+
+            file_tree_view.update(&mut app, |view, ctx| {
+                view.set_is_active(true, ctx);
+                view.set_root_directories(vec![tree.clone()], ctx);
+            });
+            await_repository_indexed(&mut app, &repository_metadata_model, &tree).await;
+
+            file_tree_view.update(&mut app, |view, ctx| {
+                let root_id = super::FileTreeIdentifier {
+                    root: std_path(&tree),
+                    index: 0,
+                };
+                view.create_new_directory(&root_id, ctx);
+                view.editor_view.update(ctx, |editor, ctx| {
+                    editor.set_buffer_text("dir1", ctx);
+                });
+                view.commit_pending_edit(ctx);
+
+                std::fs::remove_dir(&created).expect("created directory is removed");
+                send_stale_snapshot(view, &tree, ctx);
+            });
+
+            file_tree_view.read(&app, |view, _ctx| {
+                assert!(!flattened_paths(view, &tree).contains(&std_path(&created)));
+                assert!(view.pending_created_entries.is_empty());
+            });
+        });
+    });
+}
+
+#[test]
+fn deleted_entry_stays_removed_after_rebuild_and_stale_model_snapshot() {
+    VirtualFS::test("file_tree_delete_stale_snapshot", |dirs, mut vfs| {
+        vfs.mkdir("tree/dir1")
+            .with_files(vec![Stub::FileWithContent("tree/file1.txt", "hello")]);
+        let tree = dirs.tests().join("tree");
+
+        App::test((), |mut app| async move {
+            let (_, repository_metadata_model) = initialize_app(&mut app);
+            let (_, file_tree_view) = app.add_window(WindowStyle::NotStealFocus, FileTreeView::new);
+
+            file_tree_view.update(&mut app, |view, ctx| {
+                view.set_is_active(true, ctx);
+                view.set_root_directories(vec![tree.clone()], ctx);
+            });
+            await_repository_indexed(&mut app, &repository_metadata_model, &tree).await;
+
+            for name in ["dir1", "file1.txt"] {
+                let deleted = std_path(&tree.join(name));
+                file_tree_view.update(&mut app, |view, ctx| {
+                    let index = flattened_paths(view, &tree)
+                        .iter()
+                        .position(|path| path == &deleted)
+                        .expect("entry is listed before deletion");
+                    let id = super::FileTreeIdentifier {
+                        root: std_path(&tree),
+                        index,
+                    };
+                    view.delete_item(&id, ctx);
+                    view.rebuild_flattened_items();
+                    assert!(!flattened_paths(view, &tree).contains(&deleted));
+
+                    send_stale_snapshot(view, &tree, ctx);
+                    assert!(!flattened_paths(view, &tree).contains(&deleted));
+                });
+            }
         });
     });
 }

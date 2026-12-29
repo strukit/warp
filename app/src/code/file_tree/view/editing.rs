@@ -7,7 +7,7 @@ mod tests;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use repo_metadata::file_tree_store::FileTreeEntryState;
+use repo_metadata::file_tree_store::{FileTreeDirectoryEntryState, FileTreeEntryState};
 use repo_metadata::{FileMetadata, FileTreeEntry};
 use warp_core::send_telemetry_from_ctx;
 use warp_util::standardized_path::StandardizedPath;
@@ -75,12 +75,30 @@ pub(super) fn sort_entries_for_file_tree(
 impl FileTreeView {
     /// Creates a new file below the directory at the given identifier.
     pub(super) fn create_new_file(&mut self, id: &FileTreeIdentifier, ctx: &mut ViewContext<Self>) {
+        self.start_creating_entry(id, PendingEditKind::CreateNewFile, ctx);
+    }
+
+    /// Creates a new directory below the directory at the given identifier.
+    pub(super) fn create_new_directory(
+        &mut self,
+        id: &FileTreeIdentifier,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        self.start_creating_entry(id, PendingEditKind::CreateNewDirectory, ctx);
+    }
+
+    fn start_creating_entry(
+        &mut self,
+        id: &FileTreeIdentifier,
+        kind: PendingEditKind,
+        ctx: &mut ViewContext<Self>,
+    ) {
         let Some(root_dir) = self.root_directories.get_mut(&id.root) else {
             return;
         };
         let (path, depth) = match root_dir.items.get(id.index) {
             Some(FileTreeItem::File { .. }) => {
-                log::warn!("Cannot create a new file below a file");
+                log::warn!("Cannot create a new entry below a file");
                 return;
             }
             Some(FileTreeItem::DirectoryHeader {
@@ -89,26 +107,38 @@ impl FileTreeView {
             _ => return,
         };
 
-        // Ensure the parent directory is expanded before creating a file beneath it.
+        // Ensure the parent directory is expanded before creating an entry beneath it.
         if !self.is_folder_expanded(&id.root, &path) {
             self.toggle_folder_expansion(&id.root, &path, ctx);
         }
 
-        // Create a dummy FileTreeItem for the file we are about to create--we'll replace
-        // this with something real once the user types in the actual file.
+        // Create a dummy FileTreeItem for the entry we are about to create--we'll replace
+        // this with something real once the user types in the actual name.
         let new_item_index = id.index + 1;
         let Some(root_dir) = self.root_directories.get_mut(&id.root) else {
             return;
         };
-        root_dir.items.insert(
-            new_item_index,
-            FileTreeItem::File {
-                metadata: FileMetadata::from_standardized(path.join("new_file"), false).into(),
+        let placeholder = match kind {
+            PendingEditKind::CreateNewDirectory => FileTreeItem::DirectoryHeader {
+                directory: FileTreeDirectoryEntryState {
+                    path: Arc::new(path.join("new_directory")),
+                    ignored: false,
+                    loaded: true,
+                },
                 depth: depth + 1,
                 mouse_state_handle: MouseStateHandle::default(),
                 draggable_state: warpui::elements::DraggableState::default(),
             },
-        );
+            PendingEditKind::CreateNewFile | PendingEditKind::RenameExisting => {
+                FileTreeItem::File {
+                    metadata: FileMetadata::from_standardized(path.join("new_file"), false).into(),
+                    depth: depth + 1,
+                    mouse_state_handle: MouseStateHandle::default(),
+                    draggable_state: warpui::elements::DraggableState::default(),
+                }
+            }
+        };
+        root_dir.items.insert(new_item_index, placeholder);
 
         // Ensure the new item we just created is selected.
         let new_id = FileTreeIdentifier {
@@ -119,10 +149,7 @@ impl FileTreeView {
 
         // Ensure the editor is focused.
         ctx.focus(&self.editor_view);
-        self.pending_edit = Some(PendingEdit {
-            id: new_id,
-            kind: PendingEditKind::CreateNewFile,
-        });
+        self.pending_edit = Some(PendingEdit { id: new_id, kind });
     }
 
     /// Starts a rename edit on the item at the given identifier.
@@ -195,11 +222,57 @@ impl FileTreeView {
 
                 if let Some(root_dir) = self.root_directories.get_mut(&file_tree_id.root) {
                     // Ensure the file tree has the new item we've just created.
-                    Self::insert_entry(&mut root_dir.entry, new_entry);
+                    Self::insert_entry(&mut root_dir.entry, new_entry.clone());
                 }
+                self.record_pending_created_entry(&file_tree_id.root, new_entry);
 
                 self.open_in_new_pane(&file_tree_id, ctx);
                 self.rebuild_flattened_items();
+            }
+            PendingEditKind::CreateNewDirectory => {
+                let new_entry = {
+                    let Some(root_dir) = self.root_directories.get_mut(&file_tree_id.root) else {
+                        return;
+                    };
+                    let Some(item) = root_dir.items.get_mut(file_tree_id.index) else {
+                        return;
+                    };
+
+                    if let FileTreeItem::DirectoryHeader { directory, .. } = item {
+                        let mut new_std = (*directory.path).clone();
+                        new_std.set_file_name(&buffer_content);
+                        let local_path = new_std.to_local_path_lossy();
+
+                        if let Err(e) = std::fs::create_dir(&local_path) {
+                            log::warn!("Failed to create directory: {e}");
+                            root_dir.items.remove(file_tree_id.index);
+                            if self.selected_item.as_ref() == Some(&file_tree_id) {
+                                self.selected_item = None;
+                            }
+                            ctx.notify();
+                            return;
+                        }
+
+                        directory.path = Arc::new(new_std);
+                        send_telemetry_from_ctx!(TelemetryEvent::FileTreeItemCreated, ctx);
+
+                        FileTreeEntryState::Directory(directory.clone())
+                    } else {
+                        return;
+                    }
+                };
+
+                if let Some(root_dir) = self.root_directories.get_mut(&file_tree_id.root) {
+                    Self::insert_entry(&mut root_dir.entry, new_entry.clone());
+                }
+                self.record_pending_created_entry(&file_tree_id.root, new_entry);
+
+                self.rebuild_flatten_items_impl(Some(&file_tree_id), None, None);
+                if let Some(selected_id) = self.selected_item.clone() {
+                    self.perform_scroll(&selected_id);
+                }
+                ctx.focus_self();
+                ctx.notify();
             }
             PendingEditKind::RenameExisting => {
                 let Some(root_dir) = self.root_directories.get(&file_tree_id.root) else {
@@ -239,6 +312,10 @@ impl FileTreeView {
 
                 // Rebuild and select the renamed item using its FileTreeIdentifier
                 self.rebuild_flatten_items_impl(Some(&file_tree_id), None, None);
+                if let Some(selected_id) = self.selected_item.clone() {
+                    self.perform_scroll(&selected_id);
+                }
+                ctx.focus_self();
                 ctx.notify();
             }
         }
@@ -254,9 +331,11 @@ impl FileTreeView {
             self.editor_view.update(ctx, |view, ctx| {
                 view.clear_buffer(ctx);
             });
-            // Only remove placeholder in the create-new-file flow.
-            if pending_edit.kind == PendingEditKind::CreateNewFile
-                && let Some(root_dir) = self.root_directories.get_mut(&id.root)
+            // Only remove the placeholder in the create flows.
+            if matches!(
+                pending_edit.kind,
+                PendingEditKind::CreateNewFile | PendingEditKind::CreateNewDirectory
+            ) && let Some(root_dir) = self.root_directories.get_mut(&id.root)
             {
                 root_dir.items.remove(id.index);
             }
@@ -265,7 +344,7 @@ impl FileTreeView {
     }
 
     /// Inserts a new entry into the tree.
-    fn insert_entry(root_entry: &mut FileTreeEntry, child_entry: FileTreeEntryState) {
+    pub(super) fn insert_entry(root_entry: &mut FileTreeEntry, child_entry: FileTreeEntryState) {
         let Some(parent) = child_entry.path().parent() else {
             return;
         };
