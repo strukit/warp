@@ -83,6 +83,7 @@ pub struct FileTreeIdentifier {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingEditKind {
     CreateNewFile,
+    CreateNewDirectory,
     RenameExisting,
 }
 
@@ -119,6 +120,9 @@ pub enum FileTreeAction {
         id: FileTreeIdentifier,
     },
     NewFileBelowDirectory {
+        id: FileTreeIdentifier,
+    },
+    NewDirectoryBelowDirectory {
         id: FileTreeIdentifier,
     },
     OpenInNewPane {
@@ -264,6 +268,10 @@ pub struct FileTreeView {
     position_id: String,
     /// The pending edit, if any
     pending_edit: Option<PendingEdit>,
+    /// Newly created entries awaiting confirmation from `RepoMetadataModel`.
+    pending_created_entries: HashMap<StandardizedPath, Vec<FileTreeEntryState>>,
+    /// Deleted paths awaiting confirmation from `RepoMetadataModel`.
+    pending_deleted_paths: HashMap<StandardizedPath, Vec<StandardizedPath>>,
     /// Editor view used for editing (renaming, creating) an item in the tree.
     editor_view: ViewHandle<EditorView>,
     /// Handle to track the currently focused file
@@ -552,6 +560,7 @@ impl FileTreeView {
                             if let Some(root_dir) = self.root_directories.get_mut(root_path) {
                                 root_dir.entry = state.entry.clone();
                             }
+                            self.reapply_pending_changes(root_path);
                         }
 
                         for root_path in &root_paths {
@@ -718,6 +727,8 @@ impl FileTreeView {
             context_menu_state: None,
             position_id: format!("file_tree_{}", ctx.view_id()),
             pending_edit: None,
+            pending_created_entries: HashMap::new(),
+            pending_deleted_paths: HashMap::new(),
             editor_view,
             active_file_model: None,
             has_terminal_session: false,
@@ -1335,6 +1346,7 @@ impl FileTreeView {
                     if let Some(root_dir) = self.root_directories.get_mut(root_path) {
                         root_dir.entry = repo_entry;
                     }
+                    self.reapply_pending_changes(root_path);
                 } else {
                     self.register_and_refresh_lazy_loaded_directory(root_path, ctx);
                 }
@@ -1439,6 +1451,7 @@ impl FileTreeView {
             && let Some(root_dir) = self.root_directories.get_mut(root_path)
         {
             root_dir.entry = state.entry.clone();
+            self.reapply_pending_changes(root_path);
         }
     }
 
@@ -1578,6 +1591,7 @@ impl FileTreeView {
             match repo_state {
                 Some(IndexedRepoState::Indexed(state)) => {
                     root_dir.entry = state.entry.clone();
+                    self.reapply_pending_changes(path);
                 }
                 Some(IndexedRepoState::Pending(_)) => {
                     // Repo is being (re-)indexed. Keep whatever entry we already
@@ -1593,6 +1607,68 @@ impl FileTreeView {
 
     fn create_empty_entry(path: &StandardizedPath) -> FileTreeEntry {
         FileTreeEntry::new_for_directory(Arc::new(path.clone()))
+    }
+
+    fn record_pending_created_entry(
+        &mut self,
+        root_path: &StandardizedPath,
+        entry: FileTreeEntryState,
+    ) {
+        let entry_path = entry.path().clone();
+        let pending = self
+            .pending_created_entries
+            .entry(root_path.clone())
+            .or_default();
+        pending.retain(|existing| existing.path() != &entry_path);
+        pending.push(entry);
+    }
+
+    fn reapply_pending_changes(&mut self, root_path: &StandardizedPath) {
+        self.reapply_pending_created_entries(root_path);
+        self.reapply_pending_deleted_paths(root_path);
+    }
+
+    fn reapply_pending_deleted_paths(&mut self, root_path: &StandardizedPath) {
+        let Some(pending) = self.pending_deleted_paths.get_mut(root_path) else {
+            return;
+        };
+        let Some(root_dir) = self.root_directories.get_mut(root_path) else {
+            return;
+        };
+
+        pending.retain(|path| {
+            if root_dir.entry.get(path).is_none() || path.to_local_path_lossy().exists() {
+                return false;
+            }
+            root_dir.entry.remove(path);
+            true
+        });
+    }
+
+    fn reapply_pending_created_entries(&mut self, root_path: &StandardizedPath) {
+        let Some(mut pending) = self.pending_created_entries.remove(root_path) else {
+            return;
+        };
+        let Some(root_dir) = self.root_directories.get_mut(root_path) else {
+            return;
+        };
+
+        pending.retain(|entry| {
+            let path = entry.path();
+            if root_dir.entry.get(path).is_some() {
+                return false;
+            }
+            if path.to_local_path_lossy().exists() {
+                Self::insert_entry(&mut root_dir.entry, entry.clone());
+                return true;
+            }
+            false
+        });
+
+        if !pending.is_empty() {
+            self.pending_created_entries
+                .insert(root_path.clone(), pending);
+        }
     }
 
     /// Rebuilds the flattened items list for a single root directory only,
@@ -1649,6 +1725,22 @@ impl FileTreeView {
             let mut items = Vec::with_capacity(root_dir.items.len());
             let entry_state = root_dir.entry.clone();
 
+            let pending_create_placeholder = self
+                .pending_edit
+                .as_ref()
+                .filter(|edit| {
+                    edit.id.root == root_path
+                        && matches!(
+                            edit.kind,
+                            PendingEditKind::CreateNewFile | PendingEditKind::CreateNewDirectory
+                        )
+                })
+                .and_then(|edit| {
+                    let item = root_dir.items.get(edit.id.index)?.clone();
+                    let parent_path = item.path().parent()?;
+                    Some((parent_path, item))
+                });
+
             // Only get the path for the item if this is the root that contains the selection
             let selected_item_path = id_to_preserve
                 .as_ref()
@@ -1665,8 +1757,25 @@ impl FileTreeView {
                 &mut items,
             );
 
+            let mut restored_pending_index = None;
+            if let Some((parent_path, placeholder_item)) = pending_create_placeholder
+                && let Some(parent_index) =
+                    items.iter().position(|item| item.path() == &parent_path)
+            {
+                let insert_index = parent_index + 1;
+                items.insert(insert_index, placeholder_item);
+                restored_pending_index = Some(insert_index);
+            }
+
             if let Some(root_dir) = self.root_directories.get_mut(&root_path) {
                 root_dir.items = items;
+            }
+
+            if let Some(index) = restored_pending_index
+                && let Some(pending_edit) = self.pending_edit.as_mut()
+                && pending_edit.id.root == root_path
+            {
+                pending_edit.id.index = index;
             }
 
             // If we found the selection in this root, update selected_item.
@@ -1675,7 +1784,7 @@ impl FileTreeView {
             if let Some(id) = id_to_preserve.as_ref()
                 && id.root == root_path
             {
-                if let Some(index) = new_index {
+                if let Some(index) = restored_pending_index.or(new_index) {
                     self.selected_item = Some(FileTreeIdentifier {
                         root: root_path,
                         index,
@@ -2373,6 +2482,13 @@ impl FileTreeView {
                             })
                             .into_item(),
                     );
+                    items.push(
+                        MenuItemFields::new("New directory")
+                            .with_on_select_action(FileTreeAction::NewDirectoryBelowDirectory {
+                                id: id.clone(),
+                            })
+                            .into_item(),
+                    );
                     items.push(MenuItem::Separator);
                     if self.has_terminal_session {
                         items.push(
@@ -2603,6 +2719,16 @@ impl FileTreeView {
                         root_path
                     );
                 }
+            }
+
+            for root_path in affected_roots {
+                if let Some(root_dir) = self.root_directories.get_mut(&root_path) {
+                    root_dir.entry.remove(&std_path);
+                }
+                self.pending_deleted_paths
+                    .entry(root_path)
+                    .or_default()
+                    .push(std_path.clone());
             }
 
             // Emit event to notify workspace that a file was deleted
@@ -3100,6 +3226,11 @@ impl TypedActionView for FileTreeView {
             FileTreeAction::NewFileBelowDirectory { id } => {
                 if !self.is_remote_item(id) {
                     self.create_new_file(id, ctx);
+                }
+            }
+            FileTreeAction::NewDirectoryBelowDirectory { id } => {
+                if !self.is_remote_item(id) {
+                    self.create_new_directory(id, ctx);
                 }
             }
             FileTreeAction::OpenInNewPane { id } => {
